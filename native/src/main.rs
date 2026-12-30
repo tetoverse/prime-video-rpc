@@ -160,8 +160,12 @@ fn parse_hud_subtitle(sub: &str) -> (Option<u32>, Option<u32>, String) {
     }
     let lower = s.to_ascii_lowercase();
 
-    // e.g. "Season 1, Ep. 19 A Dozen Red Roses"
-    if lower.starts_with("season ") || lower.starts_with("sezon ") {
+    // e.g. "Season 1, Ep. 19 A Dozen Red Roses" or "1. Sezon, 19. Bölüm - Title"
+    if lower.starts_with("season ")
+        || lower.starts_with("sezon ")
+        || ((lower.contains("season") || lower.contains("sezon"))
+            && (lower.contains("ep") || lower.contains("böl")))
+    {
         let mut nums = Vec::new();
         let mut rest_idx = 0;
         let bytes = s.as_bytes();
@@ -181,11 +185,39 @@ fn parse_hud_subtitle(sub: &str) -> (Option<u32>, Option<u32>, String) {
             }
         }
         if nums.len() == 2 {
-            let title = s[rest_idx..]
+            let mut rest = s[rest_idx..].trim();
+            for prefix in [". Bölüm", ". bölüm", "Bölüm", "bölüm", "Böl.", "böl."] {
+                if let Some(stripped) = rest.strip_prefix(prefix) {
+                    rest = stripped.trim();
+                }
+            }
+            let title = rest
                 .trim_start_matches(|c: char| matches!(c, ' ' | '-' | '–' | '—' | ':' | '.' | ','))
                 .trim()
                 .to_string();
             return (Some(nums[0]), Some(nums[1]), title);
+        }
+    }
+
+    // e.g. "Ep. 20 Red Sauce" or "Episode 20 - Red Sauce"
+    if lower.starts_with("ep.") || lower.starts_with("ep ") || lower.starts_with("episode ") {
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() && !bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i > start {
+            if let Ok(ep) = s[start..i].parse::<u32>() {
+                let title = s[i..]
+                    .trim_start_matches(|c: char| matches!(c, ' ' | '-' | '–' | '—' | ':' | '.' | ','))
+                    .trim()
+                    .to_string();
+                return (None, Some(ep), title);
+            }
         }
     }
 
@@ -253,6 +285,12 @@ struct Tracker {
     url: String,
     player_open: bool,
     paused: bool,
+    // Remember live episode overrides from player HUD / auto-advance so HUD fade-out
+    // does NOT revert back to the stale background detail page's "Resume S1 E19" button.
+    live_override_url: String,
+    live_season: Option<u32>,
+    live_episode: Option<u32>,
+    live_ep_title: String,
     anchor_pos: Option<f64>,
     anchor_dur: Option<f64>,
     anchor_wall: Option<f64>,
@@ -324,12 +362,82 @@ impl Tracker {
                 };
 
                 let show = if !hud_show.is_empty() { hud_show } else { doc_show };
-                let season = hud_s.or(meta.season).or(doc_season);
-                let episode = hud_e.or(meta.episode);
-                let ep_title = if !hud_ep_title.is_empty() {
-                    hud_ep_title
+
+                // Clear live override if navigated to a different show/season URL or closed player
+                if !url.is_empty() && url != self.live_override_url {
+                    self.live_override_url.clear();
+                    self.live_season = None;
+                    self.live_episode = None;
+                    self.live_ep_title.clear();
+                }
+
+                // 1. Live HUD always wins and gets persisted for this URL
+                if player_open && (hud_e.is_some() || !hud_ep_title.is_empty()) {
+                    self.live_override_url = url.clone();
+                    if hud_s.is_some() {
+                        self.live_season = hud_s;
+                    }
+                    if hud_e.is_some() {
+                        self.live_episode = hud_e;
+                    }
+                    if !hud_ep_title.is_empty() {
+                        self.live_ep_title = hud_ep_title.clone();
+                    } else if let Some(ep) = hud_e {
+                        if let Some(t) = meta.episodes.get(&ep) {
+                            self.live_ep_title = t.clone();
+                        }
+                    }
+                } else if player_open && self.player_open {
+                    // 2. Smart auto-advance detection if user transitioned to next episode while HUD was hidden:
+                    //    Previous position was near end (or duration changed) and new clock starts near 0:00.
+                    if let Some(ref c) = clock {
+                        let prev_pos = self.current_position(now).unwrap_or(0.0);
+                        let prev_dur = self.anchor_dur.unwrap_or(0.0);
+                        let near_end = prev_dur > 300.0 && prev_pos >= prev_dur - 240.0;
+                        let dur_changed = prev_dur > 300.0
+                            && c.duration_sec > 300.0
+                            && (c.duration_sec - prev_dur).abs() >= 10.0;
+                        let restarted = c.position_sec < 45.0 && prev_pos > 120.0;
+
+                        if (near_end || dur_changed) && restarted {
+                            if let Some(cur_ep) = self.episode {
+                                let next_ep = cur_ep + 1;
+                                if let Some(next_title) = meta.episodes.get(&next_ep) {
+                                    self.live_override_url = url.clone();
+                                    self.live_season = self.season.or(meta.season).or(doc_season);
+                                    self.live_episode = Some(next_ep);
+                                    self.live_ep_title = next_title.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let season = if player_open {
+                    hud_s.or(self.live_season).or(meta.season).or(doc_season)
                 } else {
-                    meta.episode_title
+                    meta.season.or(doc_season)
+                };
+                let episode = if player_open {
+                    hud_e.or(self.live_episode).or(meta.episode)
+                } else {
+                    meta.episode
+                };
+                let ep_title = if player_open {
+                    if !hud_ep_title.is_empty() {
+                        hud_ep_title
+                    } else if !self.live_ep_title.is_empty() {
+                        self.live_ep_title.clone()
+                    } else if let Some(ep) = episode {
+                        meta.episodes
+                            .get(&ep)
+                            .cloned()
+                            .unwrap_or_else(|| meta.episode_title.clone())
+                    } else {
+                        meta.episode_title.clone()
+                    }
+                } else {
+                    meta.episode_title.clone()
                 };
                 let is_series = doc_series || season.is_some() || episode.is_some();
 
@@ -361,6 +469,10 @@ impl Tracker {
                 self.player_open = player_open;
 
                 if !player_open {
+                    self.live_override_url.clear();
+                    self.live_season = None;
+                    self.live_episode = None;
+                    self.live_ep_title.clear();
                     self.paused = false;
                     self.anchor_pos = None;
                     self.anchor_dur = None;

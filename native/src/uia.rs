@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::Instant;
 use windows::core::VARIANT;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
@@ -22,6 +23,7 @@ pub struct PageMeta {
     pub season: Option<u32>,
     pub episode: Option<u32>,
     pub episode_title: String,
+    pub episodes: HashMap<u32, String>,
     pub duration_min: Option<u32>,
     pub remaining_min: Option<u32>,
 }
@@ -237,16 +239,63 @@ fn is_standalone_duration(text: &str) -> bool {
     t.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) && parse_minutes(&t).is_some()
 }
 
-fn match_numbered_title(text: &str, ep_num: u32) -> Option<String> {
-    let prefix = format!("{ep_num}. ");
+fn parse_numbered_episode(text: &str) -> Option<(u32, String)> {
     let trimmed = text.trim();
-    if let Some(rest) = trimmed.strip_prefix(&prefix) {
-        let title = rest.trim();
-        if !title.is_empty() && title.len() < 120 {
-            return Some(title.to_string());
-        }
+    let dot = trimmed.find(". ")?;
+    if dot == 0 || dot > 3 {
+        return None;
     }
-    None
+    let num: u32 = trimmed[..dot].parse().ok()?;
+    if num == 0 || num > 250 {
+        return None;
+    }
+    let title = trimmed[dot + 2..].trim();
+    if title.is_empty() || title.len() >= 120 {
+        return None;
+    }
+    Some((num, title.to_string()))
+}
+
+fn collect_element_text(st: &UiaState, el: &IUIAutomationElement) -> String {
+    unsafe {
+        if let Ok(n) = el.CachedName() {
+            let s = n.to_string();
+            if !s.trim().is_empty() {
+                return s.trim().to_string();
+            }
+        }
+        let Ok(true_cond) = st.uia.CreateTrueCondition() else {
+            return String::new();
+        };
+        let Ok(children) = el.FindAllBuildCache(TreeScope_Descendants, &true_cond, &st.doc_cache)
+        else {
+            return String::new();
+        };
+        let mut parts = Vec::new();
+        let count = children.Length().unwrap_or(0);
+        for i in 0..count {
+            if let Ok(c) = children.GetElement(i) {
+                if let Ok(b) = c.CachedName() {
+                    let s = b.to_string();
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        parts.push(t.to_string());
+                    }
+                }
+            }
+        }
+        parts.join(" ")
+    }
+}
+
+fn looks_like_episode_subtitle(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    if s.len() > 140 {
+        return false;
+    }
+    ((lower.contains("season ") || lower.contains("sezon "))
+        && (lower.contains("ep") || lower.contains("böl")))
+        || extract_s_e(s).is_some()
 }
 
 fn get_value_url(el: &IUIAutomationElement) -> String {
@@ -443,13 +492,27 @@ impl UiaReader {
             let mut resume_idx: Option<usize> = None;
 
             for i in 0..count {
-                let n = all
-                    .GetElement(i as i32)
-                    .ok()
-                    .and_then(|e| e.CachedName().ok())
+                let Ok(el) = all.GetElement(i as i32) else {
+                    names.push(String::new());
+                    continue;
+                };
+                let n = el
+                    .CachedName()
+                    .map(|b| b.to_string())
+                    .unwrap_or_default();
+                let cls = el
+                    .CachedClassName()
                     .map(|b| b.to_string())
                     .unwrap_or_default();
                 if !n.is_empty() {
+                    if cls == "hGJxLu" || i > 40 {
+                        if let Some((ep_num, ep_title)) = parse_numbered_episode(&n) {
+                            // Prefer hGJxLu class entries if duplicates exist
+                            if cls == "hGJxLu" || !meta.episodes.contains_key(&ep_num) {
+                                meta.episodes.insert(ep_num, ep_title);
+                            }
+                        }
+                    }
                     let nl = n.to_ascii_lowercase();
                     if nl.contains("resume") || nl.contains("continue") || nl.contains("devam") || meta.episode.is_none() {
                         if let Some((s, e)) = extract_s_e(&n) {
@@ -465,40 +528,19 @@ impl UiaReader {
             }
 
             if let Some(ep) = meta.episode {
+                if let Some(t) = meta.episodes.get(&ep) {
+                    meta.episode_title = t.clone();
+                }
                 if let Some(ri) = resume_idx {
                     let from = ri.saturating_sub(6);
                     let to = (ri + 13).min(names.len());
                     for t in &names[from..to] {
-                        if meta.episode_title.is_empty() {
-                            if let Some(title) = match_numbered_title(t, ep) {
-                                meta.episode_title = title;
-                            }
-                        }
                         let tl = t.to_ascii_lowercase();
                         if meta.remaining_min.is_none() && (tl.contains("left") || tl.contains("kald")) {
                             meta.remaining_min = parse_minutes(t);
                         }
                         if meta.duration_min.is_none() && is_standalone_duration(t) {
                             meta.duration_min = parse_minutes(t);
-                        }
-                    }
-                }
-                if meta.episode_title.is_empty() {
-                    for (i, t) in names.iter().enumerate() {
-                        if let Some(title) = match_numbered_title(t, ep) {
-                            meta.episode_title = title;
-                            let from = i.saturating_sub(6);
-                            let to = (i + 11).min(names.len());
-                            for u in &names[from..to] {
-                                let ul = u.to_ascii_lowercase();
-                                if meta.remaining_min.is_none() && (ul.contains("left") || ul.contains("kald")) {
-                                    meta.remaining_min = parse_minutes(u);
-                                }
-                                if meta.duration_min.is_none() && is_standalone_duration(u) {
-                                    meta.duration_min = parse_minutes(u);
-                                }
-                            }
-                            break;
                         }
                     }
                 }
@@ -539,12 +581,21 @@ impl UiaReader {
                 let name = el.CachedName().map(|b| b.to_string()).unwrap_or_default();
                 let ct = el.CachedControlType().unwrap_or_default();
 
-                if cls.contains("atvwebplayersdk-title-text") && !name.is_empty() {
-                    hud.title = name.trim().to_string();
-                } else if cls.contains("atvwebplayersdk-subtitle-text") && !name.is_empty() {
-                    hud.subtitle = name.trim().to_string();
-                } else if cls.contains("atvwebplayersdk-timeindicator-text") && !name.is_empty() {
-                    hud.time_text = name.trim().to_string();
+                if cls.contains("atvwebplayersdk-title-text") {
+                    let txt = collect_element_text(st, &el);
+                    if !txt.is_empty() {
+                        hud.title = txt;
+                    }
+                } else if cls.contains("atvwebplayersdk-subtitle-text") {
+                    let txt = collect_element_text(st, &el);
+                    if !txt.is_empty() {
+                        hud.subtitle = txt;
+                    }
+                } else if cls.contains("atvwebplayersdk-timeindicator-text") {
+                    let txt = collect_element_text(st, &el);
+                    if !txt.is_empty() {
+                        hud.time_text = txt;
+                    }
                 } else if cls.contains("atvwebplayersdk-playpause-button") {
                     let nl = name.to_ascii_lowercase();
                     if nl.starts_with("play") || nl.starts_with("oynat") {
@@ -566,6 +617,8 @@ impl UiaReader {
                     in_captions = false;
                 } else if in_captions && !name.trim().is_empty() {
                     captions.push(name.trim().to_string());
+                } else if !in_captions && hud.subtitle.is_empty() && looks_like_episode_subtitle(&name) {
+                    hud.subtitle = name.trim().to_string();
                 }
             }
 
