@@ -1,0 +1,12 @@
+{
+  "client_id": "YOUR_DISCORD_APPLICATION_ID",
+  "use_watching_type": true,
+  "fetch_posters": true,
+  "show_browsing": true,
+  "default_large_image": "",
+  "small_image": "",
+  "show_button": true,
+  "button_label": "Watch on Prime Video",
+  "button_url": "https://www.primevideo.com",
+  "poll_interval_ms": 2000
+}
